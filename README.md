@@ -58,17 +58,20 @@ The bot knows every service, but **only offers a service to customers when the p
 
 | Area | Description |
 |---|---|
-| 🛍️ **Plan store** | Each service (Xray, IKEv2, L2TP, …) has its own plans with their own data, duration, price and simultaneous device limit; customers only see the plans of the service they picked |
+| 🛍️ **Plan store** | The buy menu offers two services, IKEv2 and Xray (an IKEv2 buyer can also connect with L2TP and PPTP); each service has its own plans with data, duration, price and simultaneous device limit |
+| 🙍‍♂️ **Service page** | Username, service bought, data used and left, last connection and the expiry date in the Persian calendar; no separator lines, full-width buttons |
 | 📡 **Protocols from the panel** | Only protocols that have hosts on the panel are sold; panel changes apply automatically |
 | 📱 **Full delivery** | An image card with the Tifusi mark, data and expiry and the subscription QR; buttons to install the iPhone profile and copy the subscription link; and for IKEv2 and L2TP a message with the manual connection details |
 | 🔑 **Test account** | Once per user; off by default and enabled from General settings |
 | 🖥️ **Multiple panels** | Several servers with custom capacity; when one panel is full, new purchases move to the next |
 | 🔄 **Smart renewal** | Always renews the same user on the same panel; link, QR and password stay the same |
-| 📊 **Wallet and receipts** | Top up by sending a receipt, approved or rejected by the admin; atomic balance deduction (double tap = one purchase) |
+| 📊 **Wallet and receipts** | Top up by sending a receipt, approved or rejected by the admin; atomic balance deduction (double tap = one purchase); the wallet shows the date of the last charge |
+| 💳 **Card-to-card through a ticket** | No fixed card number in the bot: when a customer picks card-to-card (purchase, renewal or top-up), a "card number request" ticket opens for the main admin; the admin's reply goes to the customer with the amount, and the bot waits for that payment's receipt photo |
 | 🧾 **Wallet ledger** | Every wallet move is recorded with the balance after it; a purchase or renewal cut off by a restart is reported to the admin on start; a panel reply lost after the panel already did the work is not refunded twice; a receipt for a deleted plan goes to the wallet |
 | ⏰ **Expiry reminders** | Automatic messages 3 days and 1 day before expiry and on expiry, with a renew button |
 | 📢 **Broadcast** | Text or photo to all users at a Telegram-safe rate, with a result report |
-| 💾 **Backup** | Instant backup, automatic daily backup (to the admin and an optional channel) and restore from inside the bot |
+| 💾 **Backup** | Instant backup (main admin only), automatic daily backup (to the admin and an optional channel) and restore from inside the bot |
+| 🔐 **Security** | The panel's TLS certificate is always checked (the panel needs a valid certificate); old buttons of a deleted service show nothing; admins can't be blocked; names like t+digits are reserved for test accounts |
 | 🛡️ **Admin panel** | Sales statistics and management of orders, plans, panels, users and admins |
 
 ---
