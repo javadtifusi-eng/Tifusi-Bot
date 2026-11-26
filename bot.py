@@ -224,14 +224,9 @@ class TifusiPanelAPI:
         try:
             return self.s.request(method.upper(), self._u(path), timeout=self.timeout, **kwargs)
         except requests.exceptions.SSLError:
-            if self.s.verify is False:
-                raise PanelError("خطای SSL در اتصال به پنل")
-            self.s.verify = False
-            self.insecure = True
-            try:
-                return self.s.request(method.upper(), self._u(path), timeout=self.timeout, **kwargs)
-            except requests.RequestException as e:
-                raise PanelError(f"خطای اتصال: {e}")
+            # هرگز بی‌صدا بدون بررسی گواهی دوباره نمی‌فرستیم: وگرنه کسی وسط راه با یک گواهی جعلی
+            # رمز یا کلید API ادمین پنل را می‌گرفت.
+            raise PanelError("گواهی SSL پنل معتبر نیست؛ برای پنل دامنه با گواهی معتبر بگذارید")
         except requests.RequestException as e:
             raise PanelError(f"خطای اتصال: {e}")
 
@@ -1075,6 +1070,23 @@ def now():
 def fmt(n):
     return f"{int(n):,}"
 
+
+
+LIVE_ORDER = ("active", "delreq_pending")
+
+
+def live_order(oid, uid, admin_ok=False):
+    """سفارش زنده‌ی همین کاربر، یا None. سفارش حذف‌شده نام پنلش آزاد شده و ممکن است الان مال مشتری
+    دیگری باشد؛ پس دکمه‌های قدیمی آن (سرویس، اتصال اندروید، PSK، آموزش) دیگر چیزی نشان نمی‌دهند."""
+    try:
+        o = db.get_order(int(oid))
+    except (TypeError, ValueError):
+        return None
+    if not o or o["status"] not in LIVE_ORDER:
+        return None
+    if o["user_id"] != uid and not (admin_ok and is_admin(uid)):
+        return None
+    return o
 
 
 def get_admins():
@@ -3156,8 +3168,8 @@ async def show_services(query, uid, page=0, search=None):
 
 
 async def show_service_detail(query, uid, oid):
-    o = db.get_order(oid)
-    if not o or o["user_id"] != uid:
+    o = live_order(oid, uid)
+    if not o:
         await safe_edit(query, "❌ سرویس یافت نشد.", reply_markup=back_kb())
         return
     panel = db.get_panel(o["panel_id"])
@@ -3941,6 +3953,9 @@ async def admin_user_action(query, context, uid, action, target):
                    [[btn("✅ بله، انجام بده", f"au:{action}!:{target}")], *cancel])
         return
 
+    if action == "block" and (target == ADMIN_ID or is_admin(target)):
+        await page(query, "⛔ ادمین را نمی‌شود مسدود کرد.", cancel)
+        return
     if action in ("block", "unblock"):
         db.x("UPDATE users SET is_blocked=? WHERE id=?", (1 if action == "block" else 0, target))
         notice = "⛔ کاربر مسدود شد." if action == "block" else "✅ مسدودی کاربر برداشته شد."
@@ -4622,7 +4637,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if cmd == "pay":
             state, sd = db.get_state(uid)
             plan = user_plan(sd.get("plan_id"), uid)
-            if not plan or not sd.get("username") or sd.get("protocol") not in SERVICES:
+            if (state != "buy_pay" or not plan or not plan.get("active") or not sd.get("username")
+                    or sd.get("protocol") not in SERVICES or not plan_fits(plan, sd.get("protocol"))):
                 await safe_edit(query, "❌ جلسه خرید منقضی شده. دوباره شروع کنید.", reply_markup=back_kb())
                 db.set_state(uid, "none")
                 return
@@ -4649,8 +4665,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if cmd == "andr":
-            o = db.get_order(int(parts[1]))
-            if not o or (o["user_id"] != uid and not is_admin(uid)) or o["protocol"] not in ("ikev2", "l2tp", "pptp"):
+            o = live_order(parts[1], uid, admin_ok=True)
+            if not o or o["protocol"] not in ("ikev2", "l2tp", "pptp"):
                 return
             links = None
             panel = db.get_panel(o["panel_id"])
@@ -4687,8 +4703,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if cmd == "andpsk":
-            o = db.get_order(int(parts[1]))
-            if not o or (o["user_id"] != uid and not is_admin(uid)) or o["protocol"] not in ("ikev2", "l2tp", "pptp"):
+            o = live_order(parts[1], uid, admin_ok=True)
+            if not o or o["protocol"] not in ("ikev2", "l2tp", "pptp"):
                 return
             links = None
             panel = db.get_panel(o["panel_id"])
@@ -4707,9 +4723,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if cmd == "how":
-            kind, o = parts[1], db.get_order(int(parts[2]))
+            kind, o = parts[1], live_order(parts[2], uid, admin_ok=True)
             # The admin may open any customer's guide to see exactly what they see.
-            if not o or (o["user_id"] != uid and not is_admin(uid)) or kind not in GUIDE_LABELS:
+            if not o or kind not in GUIDE_LABELS:
                 return
             links = None
             panel = db.get_panel(o["panel_id"])
@@ -4891,6 +4907,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if cmd == "bk":
             if parts[1] == "now":
+                if uid != ADMIN_ID:  # بکاپ همه‌ی دیتابیس (با رمز پنل‌ها) فقط برای ادمین اصلی
+                    await safe_edit(query, "⛔ فقط ادمین اصلی می‌تواند بکاپ بگیرد.",
+                                    reply_markup=InlineKeyboardMarkup([[btn("🔙 بازگشت", "admin:backup")]]))
+                    return
                 await safe_edit(query, "⏳ در حال آماده‌سازی بکاپ...")
                 try:
                     await send_backup(context.bot, uid)
@@ -4973,7 +4993,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await rc_reject(query, context, int(parts[2]))
             elif parts[1] == "block":
                 r = db.get_receipt(int(parts[2]))
-                if r:
+                if r and is_admin(r["user_id"]):
+                    await query.answer("⛔ ادمین را نمی‌شود مسدود کرد.", show_alert=True)
+                elif r:
                     db.x("UPDATE users SET is_blocked=1 WHERE id=?", (r["user_id"],))
                     try:
                         await context.bot.send_message(r["user_id"], "⛔ حساب شما توسط مدیریت مسدود شد.")
@@ -5286,6 +5308,9 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
 
     # ---------- خرید ----------
     if state == "buy_username":
+        if re.fullmatch(r"[tT]\d+", text):  # t + عدد مال اکانت تست است
+            await msg.reply_text("❌ این نام رزرو است. یوزرنیم دیگری انتخاب کنید:")
+            return True
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,19}", text):
             await msg.reply_text("❌ نام کاربری نامعتبر است.\nباید با حرف انگلیسی شروع شود، ۳ تا ۲۰ کاراکتر، فقط حروف انگلیسی، عدد و _ :")
             return True
@@ -5728,7 +5753,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     uid = update.effective_user.id
     u = db.ensure_user(uid, update.effective_user.username, update.effective_user.full_name)
-    if u["is_blocked"]:
+    if u["is_blocked"] and not is_admin(uid):
         await msg.reply_text("⛔ حساب شما توسط مدیریت مسدود شده است.")
         return
     state, sd = db.get_state(uid)
@@ -5806,7 +5831,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     uid = update.effective_user.id
     u = db.ensure_user(uid, update.effective_user.username, update.effective_user.full_name)
-    if u["is_blocked"]:
+    if u["is_blocked"] and not is_admin(uid):
         return
     state, sd = db.get_state(uid)
     photo_id = msg.photo[-1].file_id
