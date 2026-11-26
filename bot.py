@@ -1075,6 +1075,55 @@ def fmt(n):
 LIVE_ORDER = ("active", "delreq_pending")
 
 
+def is_direct_ticket(tid):
+    """تیکتی که جوابش شماره کارت است (خرید مستقیم مینی‌اپ یا درخواست کارت ربات)."""
+    return bool(db.setting(CARD_REQ_KEY.format(int(tid))))
+
+
+# ---------- درخواست شماره کارت با تیکت (تصمیم جواد ۲۰۲۶-۱۱-۲۶) ----------
+# شماره کارت ثابتی در ربات نیست: مشتری «کارت به کارت» که بزند، یک تیکت برای ادمین اصلی باز می‌شود؛
+# جواب ادمین (شماره کارت) برای مشتری می‌رود و ربات دوباره منتظر عکس رسید همان کار می‌شود.
+CARD_REQ_KEY = "card_req:{}"
+
+
+async def request_card(bot, uid, wait_state, sd, amount, purpose):
+    """تیکت درخواست شماره کارت؛ متن جواب به مشتری را برمی‌گرداند."""
+    text = f"💳 درخواست شماره کارت\n📌 {purpose}\n💰 مبلغ: {fmt(amount)} تومان"
+    tid = db.create_ticket(uid, text)
+    db.set_setting(CARD_REQ_KEY.format(tid), json.dumps(
+        {"state": wait_state, "sd": sd, "amount": int(amount), "purpose": purpose}, ensure_ascii=False))
+    db.set_state(uid, "none")
+    notify_group(bot, f"💳 درخواست شماره کارت — تیکت #{tid}\n👤 {who(uid)} | 💸 {fmt(amount)} تومان", topic="tickets")
+    try:
+        await bot.send_message(ADMIN_ID, f"🎫 تیکت #{tid} — {text}\n👤 {who(uid)}\n\n✍️ شماره کارت و نام صاحب حساب را جواب بده.",
+                               reply_markup=InlineKeyboardMarkup([[btn("✍️ پاسخ (شماره کارت)", f"tk:reply:{tid}"),
+                                                                   btn("🔒 بستن", f"tk:close:{tid}")]]))
+    except Exception as e:  # noqa: BLE001
+        log.warning("card request notify failed: %s", e)
+    return (f"🎫 درخواست شماره کارت ثبت شد (تیکت #{tid})\n"
+            f"📌 {purpose}\n💰 مبلغ: {fmt(amount)} تومان\n\n"
+            f"⏳ به‌زودی شماره کارت همین‌جا برایت فرستاده می‌شود؛ بعد از واریز، عکس رسید را بفرست.")
+
+
+async def deliver_card_reply(bot, t, text):
+    """اگر تیکت درخواست کارت بود: کارت برای مشتری، و ربات منتظر رسید همان کار. True یعنی انجام شد."""
+    key = CARD_REQ_KEY.format(t["id"])
+    raw = db.setting(key)
+    if not raw:
+        return False
+    try:
+        req = json.loads(raw)
+    except ValueError:
+        return False
+    db.x("DELETE FROM settings WHERE key=?", (key,))
+    db.set_state(t["user_id"], req["state"], req.get("sd") or {})
+    await tell(bot, t["user_id"],
+               f"💳 مبلغ {fmt(req['amount'])} تومان را به کارت زیر واریز کن:\n\n{text}\n\n"
+               f"📌 {req.get('purpose', '')}\n"
+               f"‼️ مبلغ دقیقاً همین باشد.\n📸 بعد از واریز، عکس رسید را همین‌جا بفرست.", kind="support")
+    return True
+
+
 def live_order(oid, uid, admin_ok=False):
     """سفارش زنده‌ی همین کاربر، یا None. سفارش حذف‌شده نام پنلش آزاد شده و ممکن است الان مال مشتری
     دیگری باشد؛ پس دکمه‌های قدیمی آن (سرویس، اتصال اندروید، PSK، آموزش) دیگر چیزی نشان نمی‌دهند."""
@@ -1183,6 +1232,31 @@ def pbtn(text, data):
     """دکمه پهن — با فاصله نامرئی دو طرف متن تا ستون‌ها کل عرض صفحه را پر کنند."""
     return InlineKeyboardButton(f"⠀{text}⠀", callback_data=data)
 
+
+
+# فقط این دو سرویس در منوی خرید (تصمیم جواد ۲۰۲۶-۱۱-۲۶)؛ مشتری IKEv2 همچنان L2TP و PPTP را هم دارد
+BUY_SERVICES = ("ikev2", "xray")
+# هیچ خط جداکننده‌ای در ربات نیست؛ تلگرام پهنای دکمه‌ها را از پهنای متن می‌گیرد، پس یک خط نامرئی
+# (کاراکتر خالی بریل) ته متن می‌آید تا دکمه‌ها تمام‌عرض بمانند
+WIDE_PAD = "\n" + "\u2800" * 34
+
+
+def last_seen_text(value):
+    """آخرین اتصال کاربر از last_seen پنل: «الان وصله»، «۳ ساعت پیش»، «هنوز وصل نشده»."""
+    try:
+        ts = panel_expire_ts(value)
+    except (TypeError, ValueError):
+        ts = 0
+    if not ts:
+        return "هنوز وصل نشده"
+    ago = max(0, now() - ts)
+    if ago < 300:
+        return "الان وصله"
+    if ago < 3600:
+        return f"{ago // 60} دقیقه پیش"
+    if ago < 86400:
+        return f"{ago // 3600} ساعت پیش"
+    return f"{ago // 86400} روز پیش"
 
 
 def remaining_text(expire_at):
@@ -1636,13 +1710,14 @@ async def show_buy_services(query, uid):
     """قدم اول خرید: فقط سرویس‌هایی که همین الان روی پنل‌ها هاست و ظرفیت خالی دارند."""
     db.set_state(uid, "none")
     # سرویسی که هنوز پلنی ندارد نشان داده نمی‌شود تا مشتری به صفحه‌ی خالی نرسد
-    services = [s for s in available_services() if db.get_plans(active_only=True, service=s)]
+    services = [s for s in BUY_SERVICES if s in available_services() and db.get_plans(active_only=True, service=s)]
     if not services:
         await safe_edit(query, "❌ فعلاً سرویسی برای فروش در دسترس نیست. کمی بعد دوباره امتحان کنید.", reply_markup=back_kb())
         return
-    rows = [[btn(SERVICES[svc], f"proto:{svc}")] for svc in services]
+    rows = [[btn(SERVICES[svc], f"proto:{svc}") for svc in services]]
     rows.append([btn("🔙 بازگشت", "menu:back")])
-    await safe_edit(query, "🔐 خرید اشتراک\n\n🧩 سرویس (پروتکل) مورد نظر را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(rows))
+    await safe_edit(query, "🔐 خرید اشتراک\n🧩 سرویس مورد نظر را انتخاب کنید:" + WIDE_PAD,
+                    reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def show_plans(query, uid, service):
@@ -1661,11 +1736,15 @@ async def show_plans(query, uid, service):
 
 async def show_wallet(query, uid):
     bal = db.get_balance(uid)
+    last = db.one("SELECT created_at FROM wallet_log WHERE user_id=? AND amount>0 AND reason LIKE 'شارژ%' "
+                  "ORDER BY id DESC LIMIT 1", (uid,))
     kb = InlineKeyboardMarkup([
-        [btn("💰 افزایش موجودی (کارت به کارت)", "wallet:charge")],
-        [btn("👤 حساب کاربری", "acc:show"), btn("🏠 بازگشت به منوی اصلی", "menu:back")],
+        [btn("💰 افزایش موجودی", "wallet:charge")],
+        [btn("🏠 منوی اصلی", "menu:back"), btn("🪪 حساب من", "acc:show")],
     ])
-    await safe_edit(query, f"🏦 کیف پول شما\n💰 موجودی: {fmt(bal)} تومان", reply_markup=kb)
+    text = (f"💎 <b>کیف پول</b>\n\n🪙 موجودی: {fmt(bal)} تومان\n"
+            f"🧾 آخرین شارژ: {jdate(last['created_at'], False) if last else 'هنوز شارژ نشده'}" + WIDE_PAD)
+    await safe_edit(query, text, reply_markup=kb, parse_mode="HTML")
 
 
 async def show_tutorial_menu(query):
@@ -3187,40 +3266,43 @@ async def show_service_detail(query, uid, oid):
             db.update_order(oid, sub_url=fresh["subscription_url"], app_code=fresh["app_code"])
             o = db.get_order(oid)
 
-    dt = datetime.datetime.fromtimestamp(o["expire_at"]).strftime("%Y-%m-%d — %H:%M")
-
-    # مصرف از همان پنلی که سرویس روی آن ساخته شده
-    usage_line = "📊 وضعیت مصرف: در دسترس نیست (پنل پاسخ نمی‌دهد)"
+    dt = jdate(o["expire_at"], False)
     phone = o["protocol"] in ("ikev2", "l2tp", "pptp")
-    used = None
-    # سرویس گوشی مصرف را در عکس نشان می‌دهد، حتی برای نامحدود
-    if panel and (o["volume_gb"] or phone):
+    expired = o["expire_at"] <= now()
+    # کاربر پنل یک بار: مصرف و آخرین اتصال
+    pu = (fresh or {}).get("user")
+    if panel and not pu:
         try:
-            used_bytes = await asyncio.to_thread(panel_client(panel).usage, o["username"])
-            if used_bytes is not None:
-                used = gb(used_bytes)
+            pu = await asyncio.to_thread(panel_client(panel).get_user, o["username"])
         except Exception:
-            pass
+            pu = None
+    used = gb(int(pu.get("used_traffic") or 0)) if pu else None
+    num = lambda v: f"{v:g}" if isinstance(v, (int, float)) else v  # ۲۰٫۰ ← ۲۰
+    lines = [f"🙍‍♂️ `{o['username']}`",
+             f"🛒 سرویس خریداری‌شده: *{md(service_name(o['protocol']))}*"]
+    guide = phone
+    if not phone:
+        lines.append(f"🔗 لینک اشتراک: `{public_sub_url(o['sub_url']) or '-'}`")
+        # رمز و سکرت از خود پنل، تا همیشه همانی باشد که نود واقعاً چک می‌کند
+        manual = ipsec_manual_lines(fresh, o, code=lambda v: f"`{v}`", text=md)
+        if manual:
+            lines += ["", "🔧 اطلاعات اتصال (اندروید و ویندوز):"] + manual
+    lines.append("")
     if not o["volume_gb"]:
-        usage_line = "📦 حجم: نامحدود ♾ (بدون محدودیت مصرف)"
+        lines.append("📦 حجم: نامحدود ♾")
     elif used is not None:
         total = o["volume_gb"]
         left = max(0, round(total - used, 2))
-        usage_line = f"📊 وضعیت مصرف:\n📦 {total} گیگ | 🔻 {used} گیگ | ✅ {left} گیگ باقی"
-
-    creds = f"👤 یوزرنیم: `{o['username']}`"
-    if not phone:
-        creds += f"\n🔗 لینک اشتراک: `{public_sub_url(o['sub_url']) or '-'}`"
-    # رمز و سکرت از خود پنل، تا همیشه همانی باشد که نود واقعاً چک می‌کند
-    guide = o["protocol"] in ("ikev2", "l2tp", "pptp")
-    manual = [] if guide else ipsec_manual_lines(fresh, o, code=lambda v: f"`{v}`", text=md)
-    if manual:
-        creds += "\n\n🔧 اطلاعات اتصال (اندروید و ویندوز):\n" + "\n".join(manual)
-    elif guide:
-        creds += "\n\n👇 برای اتصال، دکمه‌ی گوشی خود را بزنید."
-    text = (f"{md(service_name(o['protocol']))} — #{o['id']}\n"
-            f"🖥 پنل: {md(pname)}\n\n{creds}\n\n{usage_line}\n"
-            f"⏳ {remaining_text(o['expire_at'])} | 🕓 {dt}")
+        lines += [f"📦 حجم: {num(total)} گیگ",
+                  f"🔻 مصرف: {num(used)} گیگ" + ("" if expired else f" · ✅ باقی: {num(left)} گیگ")]
+    else:
+        lines.append(f"📦 حجم: {num(o['volume_gb'])} گیگ (مصرف در دسترس نیست)")
+    if pu:
+        lines.append(f"📡 آخرین اتصال: {last_seen_text(pu.get('last_seen'))}")
+    if guide:
+        lines += ["", "👇 برای اتصال، دکمه‌ی گوشی خود را بزنید."]
+    lines += ["", f"⏳ {remaining_text(o['expire_at'])}" + ("" if expired else " مانده"), f"📅 انقضا: {dt}"]
+    text = "\n".join(lines) + WIDE_PAD
     rows = []
     if o["status"] == "active":
         if o["protocol"] == "ikev2":
@@ -3278,8 +3360,7 @@ def account_text(uid):
     orders_all = db.get_user_orders(uid, active_only=False)
     active = len([o for o in orders_all if o["status"] == "active"])
     reg = datetime.datetime.fromtimestamp(u["created_at"]).strftime("%Y/%m/%d — %H:%M") if u["created_at"] else "—"
-    return (f"🤖 اطلاعات حساب کاربری شما:\n"
-            f"━━━━━━━━━━━━━━━\n"
+    return (f"🤖 اطلاعات حساب کاربری شما:\n\n"
             f"🪪 آیدی عددی: {uid}\n"
             f"👤 نام: {u['full_name'] or '-'}\n"
             f"📱 یوزرنیم: @{u['username'] or '-'}\n"
@@ -3502,8 +3583,7 @@ async def renew_menu(query, uid, oid):
         await safe_edit(query, "❌ سرویس یافت نشد.", reply_markup=back_kb())
         return
     plans = db.get_plans(active_only=True, service=o["protocol"])
-    text = (f"♻️ تمدید / ارتقای سرویس «{o['username']}»\n"
-            f"━━━━━━━━━━━━━━━\n"
+    text = (f"♻️ تمدید / ارتقای سرویس «{o['username']}»\n\n"
             f"پلن فعلی: {vol_text(o['volume_gb'])} — {o['days']} روز\n\n"
             f"پلن جدید را انتخاب کن (می‌توانی ارتقا بدهی 👆):")
     rows = []
@@ -3525,8 +3605,7 @@ async def renew_pay_menu(query, uid, oid, pid):
         [btn("💳 کارت به کارت", f"rnw:c:{oid}:{pid}"), btn("🔙 بازگشت", f"renew:{oid}")],
     ])
     await safe_edit(query,
-        f"♻️ تمدید سرویس «{o['username']}»\n"
-        f"━━━━━━━━━━━━━━━\n"
+        f"♻️ تمدید سرویس «{o['username']}»\n\n"
         f"📦 پلن جدید: {plan_label(plan)}\n"
         f"💰 مبلغ: {fmt(plan['price'])} تومان\n\n"
         f"✅ یوزرنیم، شناسه، لینک اشتراک و QR ثابت می‌مانند.\nروش پرداخت را انتخاب کن:",
@@ -3583,20 +3662,20 @@ async def delreq_confirm(query, uid, oid):
 def receipt_admin_kb(rid):
     return InlineKeyboardMarkup([
         [btn("✅ تایید پرداخت", f"rc:ok:{rid}")],
-        [btn("❌ رد پرداخت", f"rc:no:{rid}"), btn("⭕️ شارژ دستی", f"rc:manual:{rid}")],
-        [btn("⭕️ بلاک کردن کاربر", f"rc:block:{rid}")],
+        [btn("✍️ شارژ دستی", f"rc:manual:{rid}"), btn("❌ رد پرداخت", f"rc:no:{rid}")],
+        [btn("🚫 بلاک کردن کاربر", f"rc:block:{rid}")],
     ])
 
 
 def receipt_caption(r, title):
     u = db.get_user(r["user_id"])
     uname = f"@{u['username']}" if u and u["username"] else str(r["user_id"])
-    return (f"⭕️ {title} — رسید #{r['id']}\n\n"
-            f"👤 شناسه کاربر: {r['user_id']}\n"
-            f"⚜️ نام کاربری: {uname}\n"
-            f"💸 مبلغ پرداختی: {fmt(r['amount'])} تومان\n"
-            f"💎 موجودی فعلی کاربر: {fmt(u['balance']) if u else 0} تومان\n"
-            f"🛒 کد پیگیری: R{r['id']}")
+    return (f"🧾 {title}\n\n"
+            f"🆔 شناسه‌ی کاربر: {r['user_id']}\n"
+            f"👤 نام کاربری: {uname}\n"
+            f"💵 مبلغ پرداختی: {fmt(r['amount'])} تومان\n"
+            f"💎 موجودی فعلی: {fmt(u['balance']) if u else 0} تومان\n"
+            f"🔖 کد پیگیری: R{r['id']}")
 
 
 # =================== پنل مدیریت ===================
@@ -4594,7 +4673,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if cmd == "proto":
             service = parts[1] if len(parts) > 1 else ""
-            if service not in SERVICES or not pick_panel(service):
+            if service not in BUY_SERVICES or not pick_panel(service):
                 # دکمه‌ی قدیمی یا سرویسی که الان ظرفیت/هاست ندارد
                 await safe_edit(query, "❌ این سرویس الان در دسترس نیست. دوباره از «خرید اشتراک» شروع کنید.",
                                 reply_markup=InlineKeyboardMarkup([[btn("🔙 بازگشت", "menu:buy")]]))
@@ -4645,9 +4724,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if parts[1] == "wallet":
                 await finalize_wallet_purchase(query, context, uid, sd)
             else:
-                db.set_state(uid, "buy_card_wait_receipt", sd)
-                await safe_edit(query, card_info_text(plan["price"]),
-                                reply_markup=InlineKeyboardMarkup([[btn("🔙 انصراف", "menu:buy")]]))
+                text = await request_card(context.bot, uid, "buy_card_wait_receipt", sd, plan["price"],
+                                          f"خرید سرویس {sd['username']} — {plan_label(plan)}")
+                await safe_edit(query, text, reply_markup=back_kb())
             return
 
         if cmd == "svc":
@@ -4809,9 +4888,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"💸 مبلغ تمدید: {fmt(price)} تومان\n"
                     f"💎 موجودی فعلی: {fmt(db.get_balance(uid))} تومان")
             else:
-                db.set_state(uid, "renew_card_wait_receipt", {"order_id": oid, "price": price, "plan_id": plan_id})
-                await safe_edit(query, card_info_text(price),
-                                reply_markup=InlineKeyboardMarkup([[btn("🔙 انصراف", f"svc:{oid}")]]))
+                o_name = (db.get_order(oid) or {"username": oid})["username"]
+                text = await request_card(context.bot, uid, "renew_card_wait_receipt",
+                                          {"order_id": oid, "price": price, "plan_id": plan_id}, price,
+                                          f"تمدید سرویس {o_name}")
+                await safe_edit(query, text, reply_markup=back_kb())
             return
 
         if cmd == "delreq":
@@ -5368,11 +5449,8 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
         if not (20000 <= amount <= 50000000):
             await msg.reply_text("❌ مبلغ باید بین ۲۰٬۰۰۰ تا ۵۰٬۰۰۰٬۰۰۰ تومان باشد:")
             return True
-        db.set_state(uid, "charge_confirm", {"amount": amount})
-        await msg.reply_text(card_charge_text(amount), reply_markup=InlineKeyboardMarkup([
-            [btn("✅ ادامه مراحل", "ch:go")],
-            [btn("❌ بستن لیست", "ch:cancel")],
-        ]))
+        text = await request_card(context.bot, uid, "charge_wait_receipt", {"amount": amount}, amount, "شارژ کیف پول")
+        await msg.reply_text(text, reply_markup=main_menu_kb(uid))
         return True
 
     # ---------- پشتیبانی ----------
@@ -5549,15 +5627,28 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
     # ---------- ادمین: پاسخ تیکت ----------
     if state == "ticket_reply" and is_admin(uid):
         t = db.get_ticket(sd["ticket_id"])
+        if t and t["status"] != "open":
+            db.set_state(uid, "none")
+            await msg.reply_text("❌ این تیکت قبلاً بسته شده است.")
+            return True
+        if uid != ADMIN_ID and is_direct_ticket(sd["ticket_id"]):
+            # پاسخ تیکت درخواست کارت شماره کارتی است که مشتری به آن پول می‌ریزد؛ فقط ادمین اصلی
+            db.set_state(uid, "none")
+            await msg.reply_text("⛔ پاسخ تیکت درخواست شماره کارت فقط با ادمین اصلی است.")
+            return True
         db.set_ticket(sd["ticket_id"], "closed", reply=text)
         db.set_state(uid, "none")
+        card_sent = False
         if t:
             try:
-                await tell(context.bot, t["user_id"],
-                    f"☎️ پاسخ پشتیبانی به تیکت #{t['id']}:\n\n{text}", kind="support")
+                card_sent = await deliver_card_reply(context.bot, t, text)
+                if not card_sent:
+                    await tell(context.bot, t["user_id"],
+                        f"☎️ پاسخ پشتیبانی به تیکت #{t['id']}:\n\n{text}", kind="support")
             except Exception:
                 pass
-        await msg.reply_text("✅ پاسخ ارسال و تیکت بسته شد.")
+        await msg.reply_text("✅ شماره کارت برای مشتری رفت؛ منتظر رسیدش است." if card_sent
+                             else "✅ پاسخ ارسال و تیکت بسته شد.")
         return True
 
     # ---------- ادمین: پلن ----------
@@ -5716,7 +5807,7 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
             await msg.reply_text("❌ متن خالی است؛ متن یا عکس بفرستید:")
             return True
         db.set_state(uid, "broadcast_confirm", {"text": text})
-        await msg.reply_text(f"👀 پیش‌نمایش پیام همگانی:\n━━━━━━━━━━━━━━━\n{text}\n━━━━━━━━━━━━━━━\n"
+        await msg.reply_text(f"👀 پیش‌نمایش پیام همگانی:\n\n{text}\n\n"
                              f"👥 برای {len(db.all_user_ids())} کاربر ارسال شود؟",
                              reply_markup=InlineKeyboardMarkup([[btn("✅ ارسال", "bc:go"), btn("❌ لغو", "bc:no")]]))
         return True
@@ -5861,7 +5952,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              reply_markup=main_menu_kb(uid))
         r = db.get_receipt(rid)
         await send_receipt_to_admins(context.bot, rid, photo_id,
-            receipt_caption(r, "یک پرداخت جدید انجام شده است — افزایش موجودی"))
+            receipt_caption(r, "پرداخت جدید · افزایش موجودی"))
         return
 
     if state == "buy_card_wait_receipt":
@@ -5881,7 +5972,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              reply_markup=main_menu_kb(uid))
         r = db.get_receipt(rid)
         await send_receipt_to_admins(context.bot, rid, photo_id,
-            receipt_caption(r, f"رسید خرید سرویس — {plan['volume_gb']} گیگ / {plan['days']} روز / {SERVICES[sd['protocol']]} / 👤 {sd['username']}"))
+            receipt_caption(r, f"پرداخت جدید · خرید سرویس — {plan['volume_gb']} گیگ / {plan['days']} روز / {SERVICES[sd['protocol']]} / 👤 {sd['username']}"))
         return
 
     if state == "renew_card_wait_receipt":
@@ -5893,7 +5984,7 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
                              reply_markup=main_menu_kb(uid))
         r = db.get_receipt(rid)
         await send_receipt_to_admins(context.bot, rid, photo_id,
-            receipt_caption(r, f"رسید تمدید سرویس #{oid}"))
+            receipt_caption(r, f"پرداخت جدید · تمدید سرویس {(db.get_order(oid) or {'username': oid})['username']}"))
         return
 
 
