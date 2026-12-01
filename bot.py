@@ -361,12 +361,12 @@ class TifusiPanelAPI:
         expire = datetime.datetime.fromtimestamp(int(expire_ts), tz=datetime.timezone.utc).isoformat()
         return expire, (int(total_gb) * 1024 ** 3 if total_gb else None)
 
-    def add_user(self, group_ids, username, total_gb, expire_ts, protocols=None, device_limit=0, ipsec_password=None):
+    def add_user(self, group_ids, username, total_gb, expire_ts, protocols=None, device_limit=0, ipsec_password=None, owner_id=None):
         """protocols: پروتکل‌هایی که کاربر به آن‌ها دسترسی دارد (None = همه). device_limit: سقف دستگاه همزمان (۰ = نامحدود).
         ipsec_password: رمز ورود IKEv2/L2TP؛ None یعنی پنل مثل قبل از رمز خودش استفاده کند."""
         expire, data_limit = self._limits(total_gb, expire_ts)
         body = {"username": username, "status": "active", "expire": expire, "data_limit": data_limit,
-                "group_ids": [int(g) for g in group_ids if int(g)], "note": "Tifusi Bot",
+                "group_ids": [int(g) for g in group_ids if int(g)], "note": f"Tifusi Bot · {owner_id}" if owner_id else "Tifusi Bot",  # آیدی عددی سازنده در یادداشت پنل
                 "hwid_limit": int(device_limit or 0) or None}
         if protocols:
             body["protocols"] = list(protocols)
@@ -393,7 +393,7 @@ class TifusiPanelAPI:
             user = self.find_user(username)
         except PanelError:
             return None
-        if not user or user.get("note") != "Tifusi Bot":
+        if not user or not str(user.get("note") or "").startswith("Tifusi Bot"):
             return None
         try:
             created = panel_expire_ts(user["created_at"])
@@ -1943,7 +1943,7 @@ def create_service_on_panel(user_id, plan, service, username, panel_id=None, ips
     # گروه ۰ همان «سرورهای عمومی» است و به پنل فرستاده نمی‌شود (group_ids خالی)
     res = client.add_user([gid] if gid else [], username, plan["volume_gb"], expire_at,
                           protocols=service_access_protocols(panel, service), device_limit=plan_device_limit(plan),
-                          ipsec_password=ipsec_password)
+                          ipsec_password=ipsec_password, owner_id=user_id)
     oid = db.create_order({
         "user_id": user_id, "panel_id": panel["id"], "plan_id": plan["id"],
         "protocol": service, "username": username, "password": ipsec_password or "", "inbound_id": gid,
@@ -3262,7 +3262,7 @@ def do_renew(order, plan):
         gid = int((grp["inbound_id"] if grp else order["inbound_id"]) or 0)
         res = client.add_user([gid] if gid else [], order["username"], plan["volume_gb"], expire_at,
                               protocols=protocols, device_limit=device_limit,
-                              ipsec_password=order["password"] or None)
+                              ipsec_password=order["password"] or None, owner_id=order["user_id"])
     db.update_order(order["id"], expire_at=expire_at, volume_gb=plan["volume_gb"], days=plan["days"],
                     price=plan["price"], plan_id=plan.get("id", order["plan_id"]) or order["plan_id"],
                     status="active", reminded=0,
