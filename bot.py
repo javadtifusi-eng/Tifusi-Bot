@@ -317,6 +317,11 @@ class TifusiPanelAPI:
                 return u
         return None
 
+    def name_taken(self, username):
+        """IKEv2 حروف بزرگ و کوچک را یکی می‌گیرد: «Javad» کنار «javad» ورود نفر اول را از کار می‌اندازد."""
+        obj = self._call("/api/users", params={"q": username, "limit": 200}) or {}
+        return any((u.get("username") or "").lower() == username.lower() for u in obj.get("users", []))
+
     def get_user(self, username):
         try:
             return self.find_user(username)
@@ -5458,6 +5463,7 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
 
     # ---------- خرید ----------
     if state == "buy_username":
+        text = text.lower()  # نام سرویس همیشه با حروف کوچک ساخته می‌شود
         if re.fullmatch(r"[tT]\d+", text):  # t + عدد مال اکانت تست است
             await msg.reply_text("❌ این نام رزرو است. یوزرنیم دیگری انتخاب کنید:")
             return True
@@ -5474,7 +5480,7 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
             return True
         # چک تکراری نبودن یوزرنیم روی همان پنلی که سرویس روی آن ساخته می‌شود
         try:
-            if await asyncio.to_thread(panel_client(panel).find_user, text):
+            if await asyncio.to_thread(panel_client(panel).name_taken, text):
                 await msg.reply_text("❌ این یوزرنیم قبلاً روی سرور استفاده شده. لطفاً یوزرنیم دیگری انتخاب کنید:")
                 return True
         except PanelError as e:
