@@ -22,7 +22,7 @@ import weakref
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove, WebAppInfo
 from telegram.error import RetryAfter, Forbidden, BadRequest
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler,
-                          CallbackQueryHandler, ContextTypes, filters)
+                          CallbackQueryHandler, ChatMemberHandler, ContextTypes, filters)
 
 import sqlite3
 import threading
@@ -1430,13 +1430,77 @@ async def _send_group(bot, text, topic=None):
         await bot.send_message(target, text, message_thread_id=thread)
     except Exception as e:
         if thread and "thread" in str(e).lower():
-            # The topic was deleted in the group: still report, in General.
+            # The topic was deleted in the group: still report, in General, and
+            # forget it so «🧵 ساخت تاپیک‌ها» makes it again.
+            db.set_setting(f"topic_{topic}", "")
             try:
                 await bot.send_message(target, text)
                 return
             except Exception as e2:
                 e = e2
         log.warning("group report failed: %s", e)
+
+
+# تاپیک‌های گروه گزارش؛ کلیدها همان topic=… در notify_group، بکاپ و گزارش روزانه هستند
+REPORT_TOPICS = (
+    ("sales", "🛍 فروش"), ("pay", "💸 پرداخت‌ها"), ("users", "👤 کاربران"), ("tickets", "🎫 تیکت‌ها"),
+    ("status", "📡 وضعیت"), ("backup", "💾 بکاپ"), ("report", "📊 گزارش"),
+)
+_topics_lock = asyncio.Lock()
+
+
+def forget_topics():
+    """شماره‌ی تاپیک فقط در همان گروه معنی دارد؛ با عوض شدن گروه همه پاک می‌شوند."""
+    for key, _ in REPORT_TOPICS:
+        db.set_setting(f"topic_{key}", "")
+
+
+async def setup_topics(bot):
+    """تاپیک‌هایی را که هنوز نیستند در گروه گزارش می‌سازد و شماره‌شان را ذخیره می‌کند. خروجی متن نتیجه برای ادمین است؛
+    هر خطایی فقط یعنی گزارش‌ها مثل قبل در General می‌آیند."""
+    async with _topics_lock:
+        target = _chat_target(db.setting("group_id"))
+        if target is None:
+            return "❌ اول آیدی گروه را تنظیم کنید."
+        try:
+            chat = await bot.get_chat(target)
+        except Exception as e:
+            log.warning("report group not reachable: %s", e)
+            return "⚠️ ربات به این گروه دسترسی ندارد. ربات را عضو و ادمین گروه کنید و بعد «🧵 ساخت تاپیک‌ها» را بزنید."
+        if not getattr(chat, "is_forum", False):
+            return ("ℹ️ گزارش‌ها فعلاً در General می‌آیند. برای جدا شدن‌شان، در تنظیمات گروه تلگرام «Topics» را روشن کنید، "
+                    "به ربات اجازه‌ی «مدیریت تاپیک‌ها» بدهید و «🧵 ساخت تاپیک‌ها» را بزنید.")
+        made = []
+        for key, name in REPORT_TOPICS:
+            if group_thread(key):
+                continue
+            try:
+                topic = await bot.create_forum_topic(target, name)
+            except Exception as e:
+                log.warning("creating topic %s failed: %s", key, e)
+                return ("⚠️ ساخت تاپیک‌ها کامل نشد. به ربات در گروه اجازه‌ی «مدیریت تاپیک‌ها» بدهید؛ "
+                        "بعدش خودکار یا با «🧵 ساخت تاپیک‌ها» ادامه پیدا می‌کند.")
+            db.set_setting(f"topic_{key}", str(topic.message_thread_id))
+            made.append(name)
+        if not made:
+            return "✅ همه‌ی تاپیک‌ها از قبل ساخته شده‌اند."
+        text = "✅ تاپیک‌ها ساخته شد: " + "، ".join(made)
+        if _chat_target(db.setting("backup_chat_id")) != target:
+            text += ("\n\n💾 بکاپ فعلاً فقط به پیوی ادمین اصلی می‌رود؛ اگر در گروه هم می‌خواهید، "
+                     "«کانال بکاپ» را همین گروه بگذارید (فایل بکاپ همه‌ی داده‌ها را دارد).")
+        return text
+
+
+async def on_my_chat_member(update, context):
+    """ربات در گروه گزارش ادمین شد یا اجازه‌ی مدیریت تاپیک گرفت: تاپیک‌ها همان لحظه ساخته می‌شوند."""
+    change = update.my_chat_member
+    target = _chat_target(db.setting("group_id"))
+    if target is None or not getattr(change.new_chat_member, "can_manage_topics", False):
+        return
+    chat = change.chat
+    if target == chat.id or (isinstance(target, str) and chat.username and target.lstrip("@").lower() == chat.username.lower()):
+        result = await setup_topics(context.bot)
+        log.info("report topics: %s", result)
 
 
 def notify_group(bot, text, topic=None):
@@ -4198,6 +4262,7 @@ async def admin_channel(query):
                      "گروه، گزارش لحظه‌ای (خرید، تمدید، رسید، تیکت، عضو جدید، وضعیت پنل) را هم می‌گیرد.")
     await page(query, text, [
         [btn("👥 آیدی گروه", "set:group_id"), btn("📢 آیدی کانال", "set:channel_id")],
+        [btn("🧵 ساخت تاپیک‌ها", "topics:make")],
         [btn("🕓 ساعت گزارش روزانه", "set:report_time")],
         back_row("admin:g:shop"),
     ])
@@ -5148,6 +5213,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await admin_user_action(query, context, uid, parts[1], int(parts[2]))
             return
 
+        if cmd == "topics":
+            await page(query, card("🧵 تاپیک‌های گروه گزارش", [await setup_topics(context.bot)]), [back_row("admin:channel")])
+            return
+
         if cmd == "set":
             key = parts[1]
             if key not in dict(SETTING_KEYS):
@@ -5619,9 +5688,13 @@ async def handle_state(update: Update, context: ContextTypes.DEFAULT_TYPE, state
             db.set_state(uid, "none")
             await msg.reply_text(f"✅ «{dict(SETTING_KEYS)[sd['key']]}» شد {hhmm}. از همین امروز اعمال می‌شود.")
             return True
+        if sd["key"] == "group_id" and _chat_target(text) != _chat_target(db.setting("group_id")):
+            forget_topics()
         db.set_setting(sd["key"], text)
         db.set_state(uid, "none")
         await msg.reply_text(f"✅ «{dict(SETTING_KEYS).get(sd['key'], sd['key'])}» ذخیره شد.")
+        if sd["key"] == "group_id":
+            await msg.reply_text(await setup_topics(context.bot))
         return True
 
     # ---------- ادمین: پاسخ تیکت ----------
@@ -6218,6 +6291,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, per_user(on_photo)))
     app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, per_user(on_document)))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, per_user(on_message)))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_error_handler(on_error)
     if app.job_queue:
         app.job_queue.run_repeating(health_job, interval=300, first=30)
